@@ -63,11 +63,15 @@ function snapshot(
 const file = (path: string, content: string): WorkspaceFile => ({ path, content })
 
 /** A promise the test settles by hand, to hold a call in flight. */
-function later<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
-  let resolve!: (value: T) => void
-  const promise = new Promise<T>((r) => (resolve = r))
-  return { promise, resolve }
+function later<T>(): {
+  promise: Promise<T>
+  resolve: (value: T) => void
+  reject: (error: Error) => void
+} {
+  return Promise.withResolvers<T>()
 }
+
+const onClose = api.workspace.onFlush.mock.calls[0][0] as () => void
 
 const progress = { chapters: {} }
 const initial = useWorkspace.getState()
@@ -88,7 +92,7 @@ const content = (path: string): string | undefined =>
 
 beforeEach(() => {
   vi.useFakeTimers()
-  vi.clearAllMocks()
+  vi.resetAllMocks()
   useWorkspace.setState(initial, true)
   useOpenTabs.setState({ byChapter: {}, expandedByChapter: {} })
   useCatalog.setState({ labs: null })
@@ -203,6 +207,34 @@ describe('edit', () => {
     expect(api.workspace.writeFile).toHaveBeenCalledTimes(1)
   })
 
+  it('writes newer text only after the earlier write finishes', async () => {
+    await openIssue()
+    let disk = 'start'
+    const first = later<void>()
+    api.workspace.writeFile
+      .mockImplementationOnce(async (_lab, _chapter, _path, text) => {
+        await first.promise
+        disk = text
+      })
+      .mockImplementationOnce((_lab, _chapter, _path, text) => {
+        disk = text
+      })
+    const { edit, flush } = useWorkspace.getState()
+    edit('index.js', 'first')
+    await vi.advanceTimersByTimeAsync(400)
+    edit('index.js', 'second')
+    await vi.advanceTimersByTimeAsync(400)
+    const writesBeforeRelease = api.workspace.writeFile.mock.calls.length
+    const flushed = flush()
+
+    first.resolve()
+    await flushed
+
+    expect(writesBeforeRelease).toBe(1)
+    expect(api.workspace.writeFile).toHaveBeenCalledTimes(2)
+    expect(disk).toBe('second')
+  })
+
   it('writes a file whose tab closes before the pause ends', async () => {
     await openIssue()
     useWorkspace.getState().edit('index.js', 'closing')
@@ -248,6 +280,26 @@ describe('a save that fails', () => {
     expect(api.checks.run).not.toHaveBeenCalled()
     expect(useWorkspace.getState().checking).toBeNull()
   })
+
+  it('stops a Check waiting on an autosave that fails', async () => {
+    await openIssue()
+    const write = later<void>()
+    api.workspace.writeFile.mockReturnValueOnce(write.promise)
+    api.checks.run.mockResolvedValueOnce({ results: [{ taskId: 'a', passed: true }], progress })
+    const { edit, check } = useWorkspace.getState()
+    edit('index.js', 'mine')
+    await vi.advanceTimersByTimeAsync(400)
+    const outcome = check().catch((error: unknown) => error)
+
+    write.reject(new Error('disk full'))
+    expect(await outcome).toMatchObject({ message: 'disk full' })
+    expect(api.checks.run).not.toHaveBeenCalled()
+    expect(toast.error).toHaveBeenCalledWith(
+      'Could not save index.js',
+      expect.objectContaining({ description: 'disk full' })
+    )
+    expect(content('index.js')).toBe('mine')
+  })
 })
 
 describe('refresh', () => {
@@ -278,6 +330,45 @@ describe('refresh', () => {
     reading.resolve(snapshot([file('index.js', 'old')]))
     await refresh
     expect(content('index.js')).toBe('typed while reading')
+  })
+
+  it.each(['started', 'finished'])('drops a stale snapshot after a save has %s', async (stage) => {
+    await openIssue()
+    const reading = later<WorkspaceSnapshot>()
+    const write = later<void>()
+    api.workspace.open.mockReturnValueOnce(reading.promise)
+    api.workspace.writeFile.mockReturnValueOnce(write.promise)
+    const { edit, flush, refresh } = useWorkspace.getState()
+    const refreshing = refresh()
+    edit('index.js', 'new content')
+    await vi.advanceTimersByTimeAsync(400)
+    if (stage === 'finished') {
+      write.resolve()
+      await flush()
+    }
+
+    reading.resolve(snapshot([file('index.js', 'old')]))
+    await refreshing
+    write.resolve()
+    await flush()
+
+    expect(content('index.js')).toBe('new content')
+  })
+
+  it('skips a disk read while an autosave is in progress', async () => {
+    await openIssue()
+    const write = later<void>()
+    api.workspace.writeFile.mockReturnValueOnce(write.promise)
+    api.workspace.open.mockResolvedValueOnce(snapshot([file('index.js', 'old')]))
+    const { edit, flush, refresh } = useWorkspace.getState()
+    edit('index.js', 'new content')
+    await vi.advanceTimersByTimeAsync(400)
+    await refresh()
+    write.resolve()
+    await flush()
+
+    expect(api.workspace.open).toHaveBeenCalledTimes(1)
+    expect(content('index.js')).toBe('new content')
   })
 
   it('drops what it read when another issue opened meanwhile', async () => {
@@ -373,6 +464,27 @@ describe('reset', () => {
     expect(api.workspace.writeFile).not.toHaveBeenCalled()
     expect(content('index.js')).toBe('start')
   })
+
+  it('waits for an autosave before replacing the files', async () => {
+    await openIssue()
+    const write = later<void>()
+    api.workspace.writeFile.mockReturnValueOnce(write.promise)
+    api.workspace.reset.mockResolvedValueOnce(snapshot([file('index.js', 'start')]))
+    const { edit, reset } = useWorkspace.getState()
+    edit('index.js', 'written before reset')
+    await vi.advanceTimersByTimeAsync(400)
+    edit('index.js', 'discarded')
+    const resetting = reset()
+    const resetBeforeSave = api.workspace.reset.mock.calls.length > 0
+    write.resolve()
+    await resetting
+    await vi.advanceTimersByTimeAsync(400)
+
+    expect(resetBeforeSave).toBe(false)
+    expect(api.workspace.writeFile).toHaveBeenCalledTimes(1)
+    expect(api.workspace.reset).toHaveBeenCalledWith('shop', 'one')
+    expect(content('index.js')).toBe('start')
+  })
 })
 
 describe('run', () => {
@@ -383,5 +495,32 @@ describe('run', () => {
     await useWorkspace.getState().run()
     expect(api.workspace.writeFile).toHaveBeenCalled()
     expect(useWorkspace.getState().runs).toBe(runs + 1)
+  })
+})
+
+describe('an autosave already writing to disk', () => {
+  it.each(['check', 'run', 'close'] as const)('waits before %s', async (action) => {
+    await openIssue()
+    const write = later<void>()
+    api.workspace.writeFile.mockReturnValueOnce(write.promise)
+    api.checks.run.mockResolvedValueOnce({ results: [{ taskId: 'a', passed: true }], progress })
+    const { edit, check, run, runs } = useWorkspace.getState()
+    edit('index.js', 'latest')
+    await vi.advanceTimersByTimeAsync(400)
+    const actionStarted = (): boolean => {
+      if (action === 'check') return api.checks.run.mock.calls.length > 0
+      if (action === 'run') return useWorkspace.getState().runs > runs
+      return api.workspace.flushed.mock.calls.length > 0
+    }
+
+    const done = { check, run, close: onClose }[action]()
+    await vi.advanceTimersByTimeAsync(0)
+    const startedBeforeSave = actionStarted()
+    write.resolve()
+    await done
+    await vi.waitFor(() => expect(actionStarted()).toBe(true))
+
+    expect(startedBeforeSave).toBe(false)
+    expect(api.workspace.writeFile).toHaveBeenCalledTimes(1)
   })
 })

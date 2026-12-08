@@ -123,6 +123,12 @@ interface WorkspaceStore {
 }
 
 const pendingSaves = new Map<string, ReturnType<typeof setTimeout> | undefined>()
+const inFlightSaves = new Map<string, Promise<void>>()
+
+function clearPendingSaves(): void {
+  for (const timer of pendingSaves.values()) clearTimeout(timer)
+  pendingSaves.clear()
+}
 
 /** Counts launches of an IDE and leavings of an issue, so a launch knows when it was left behind. */
 let ideLaunch = 0
@@ -143,18 +149,31 @@ export const useWorkspace = create<WorkspaceStore>()((set, get) => {
     const file = get().files.find((f) => f.path === path)
     if (!file) return
     const chapter = get().chapter
-    try {
-      await api.workspace.writeFile(...ids(), path, file.content)
-    } catch (error) {
-      // Still pending, so a refresh cannot replace text that never reached the disk. Only while
-      // this issue is open: in the next one the same path is another file.
-      if (get().chapter === chapter && !pendingSaves.has(path)) pendingSaves.set(path, undefined)
-      toast.error(`Could not save ${path}`, {
-        id: 'save-failed',
-        description: errorMessage(error)
+    const target = ids()
+    // A newer write can replace a failed one, but must wait for it to settle.
+    const previous = inFlightSaves.get(path)
+    const writing = (previous?.catch(() => {}) ?? Promise.resolve())
+      .then(() => api.workspace.writeFile(...target, path, file.content))
+      .catch((error: unknown) => {
+        if (
+          get().chapter === chapter &&
+          inFlightSaves.get(path) === writing &&
+          !pendingSaves.has(path)
+        ) {
+          pendingSaves.set(path, undefined)
+        }
+        toast.error(`Could not save ${path}`, {
+          id: 'save-failed',
+          description: errorMessage(error)
+        })
+        throw error
       })
-      throw error
-    }
+      .finally(() => {
+        if (inFlightSaves.get(path) === writing) inFlightSaves.delete(path)
+      })
+    inFlightSaves.set(path, writing)
+    await writing
+
     // A page reloads only for a file it loaded, not for a test or a note.
     const page = chapter?.preview
       ? await api.preview.uses(chapter.labId, chapter.id, [path]).catch(() => true)
@@ -239,8 +258,7 @@ export const useWorkspace = create<WorkspaceStore>()((set, get) => {
         .catch(() => {})
       // Before the timers: by now they may belong to the issue a newer open is showing.
       if (opening !== opens) return
-      for (const timer of pendingSaves.values()) clearTimeout(timer)
-      pendingSaves.clear()
+      clearPendingSaves()
       api.preview.close()
       set({
         browserExpanded: false,
@@ -317,20 +335,30 @@ export const useWorkspace = create<WorkspaceStore>()((set, get) => {
     },
 
     flush: async () => {
-      await Promise.all([...pendingSaves.keys()].map(save))
+      const writes = new Map(inFlightSaves)
+      for (const path of pendingSaves.keys()) writes.set(path, save(path))
+      const results = await Promise.allSettled(writes.values())
+      const failure = results.find((result) => result.status === 'rejected')
+      if (failure) throw failure.reason
     },
 
     refresh: async () => {
-      const chapter = get().chapter
-      if (!chapter || pendingSaves.size > 0) return
+      const { chapter, files } = get()
+      if (!chapter || pendingSaves.size > 0 || inFlightSaves.size > 0) return
       const snapshot = await api.workspace.open(chapter.labId, chapter.id)
-      // The learner may have opened another issue while the files were read.
-      if (get().chapter === chapter && pendingSaves.size === 0) applySnapshot(snapshot)
+      // An edit replaces the files array even if its save finishes before the read does.
+      if (get().chapter === chapter && get().files === files) applySnapshot(snapshot)
     },
 
     reset: async () => {
-      for (const timer of pendingSaves.values()) clearTimeout(timer)
-      pendingSaves.clear()
+      const chapter = get().chapter
+      clearPendingSaves()
+      // An earlier write must finish before the starter files replace it.
+      while (inFlightSaves.size > 0) {
+        await Promise.allSettled(inFlightSaves.values())
+        if (get().chapter !== chapter) return
+        clearPendingSaves()
+      }
       api.preview.close()
       set({ pageWindow: false })
       const snapshot = await api.workspace.reset(...ids())
